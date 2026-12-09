@@ -32,7 +32,8 @@ def fetch(symbol):
 
 def main(out_dir="data"):
     for sym in ["BTCUSDT", "DOGEUSDT", "SOLUSDT"]:
-        rows = fetch(sym)
+        now_ms = time.time() * 1000
+        rows = [k for k in fetch(sym) if k[6] < now_ms]  # closed candles only: they never change
         with open(Path(out_dir) / f"BINANCE_{sym}_1D.csv", "w", newline="") as f:
             w = csv.writer(f)
             w.writerow(["time", "open", "high", "low", "close", "volume"])

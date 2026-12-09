@@ -3,7 +3,8 @@
     python3 tools/merge_signum.py data/BINANCE_BTCUSDT_1D.csv /tmp/signum_btc.json /tmp/BTCUSDT_1D.csv
 
 The JSON is SIGNUM get-strategy-data's answer (or just its candleData list) for chart BINANCE:<COIN>/USDT, 1D.
-Its candles replace or extend the snapshot's. Exits non-zero (and writes nothing) if the result has a gap.
+Its candles extend the snapshot; a candle both have must match exactly
+(both hold closed candles only, and a closed candle never changes). Exits non-zero (and writes nothing) if the result has a gap.
 """
 import csv, json, sys
 from datetime import datetime, timezone
@@ -19,6 +20,9 @@ if isinstance(data, dict) and data.get("stale"):
     sys.exit("SIGNUM data is stale")
 for c in candles:
     t = int(datetime.fromisoformat(c["datetime"].replace("Z", "+00:00")).timestamp())
+    new = [c["open"], c["high"], c["low"], c["close"]]
+    if t in rows and any(abs(float(a) - float(b)) > 1e-9 * max(1.0, abs(float(b))) for a, b in zip(rows[t][:4], new)):
+        sys.exit(f"SIGNUM candle {c['datetime']} differs from the snapshot: {new} vs {rows[t][:4]}")
     rows[t] = [c["open"], c["high"], c["low"], c["close"], c["volume"]]
 times = sorted(rows)
 gaps = [datetime.fromtimestamp(b, timezone.utc).date() for a, b in zip(times, times[1:]) if b - a != 86400]
