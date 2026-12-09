@@ -33,4 +33,6 @@ with open(out, "w", newline="") as f:
     w.writerow(["time", "open", "high", "low", "close", "volume"])
     for t in times:
         w.writerow([t, *rows[t]])
+for c in sorted(candles, key=lambda c: c["datetime"]):
+    print("SIGNUM", c["datetime"][:10], "O", c["open"], "H", c["high"], "L", c["low"], "C", c["close"])
 print(f"{len(times)} candles, last open {datetime.fromtimestamp(times[-1], timezone.utc).date()}, {len(candles)} from SIGNUM")
