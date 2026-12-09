@@ -1,0 +1,108 @@
+// This Pine Script™ code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// Upgraded from Pine v3 (tk_cross_ema200.pine) to Pine v6 and sanitized for the backtest engine.
+// v3: order size = 100% of current equity (compounding, no leverage) instead of initial_capital / close.
+// v4: Chikou confirmation on entry (close > close 26 bars ago) + EMA200 risk-off exit (close < EMA200).
+//     Derived from in-sample loss analysis on BTC 1D (2018 → 2023), checked out-of-sample (2024 → now),
+//     on 62 other coins and with a parameter-sensitivity sweep.
+
+//@version=6
+strategy("TK Cross > EMA200 Strat 4", overlay=true,
+     initial_capital=1000,
+     default_qty_type=strategy.percent_of_equity,
+     default_qty_value=100,
+     commission_type=strategy.commission.percent,
+     commission_value=0.1,
+     slippage=0,
+     margin_long=0,
+     margin_short=0,
+     calc_on_every_tick=false,
+     calc_on_order_fills=false,
+     use_bar_magnifier=false,
+     fill_orders_on_standard_ohlc=true)
+
+// ── Inputs ──────────────────────────────────────────────────────────────────
+
+// Date range
+i_start = input.time(timestamp("1970-01-01"), "Start Date", group="Date Range",
+     tooltip="First bar on which the strategy may place orders. The default (1970-01-01) means 'from the first bar with data': trading starts as soon as the indicators are ready (the 200 EMA needs 200 bars). Indicators always calculate on all bars. Set a later date to match a specific Python engine --start date.")
+i_end   = input.time(timestamp("2069-12-31"), "End Date", group="Date Range",
+     tooltip="Last bar on which the strategy may place orders. Must match the Python engine's --end date. Any position still open after this date is shown as an open trade.")
+
+// Trend filter
+emaLength = input.int(200, "Trend EMA Length", minval=1, group="Trend Filter",
+     tooltip="Length of the EMA trend filter. Long entries are only allowed while the close is above this EMA.")
+
+// v4 improvements
+useChikou  = input.bool(true, "Require Chikou confirmation", group="v4 Filters",
+     tooltip="When on, a long is only opened if the close is above the close N bars ago (the Ichimoku Lagging Span / Chikou is above price). In-sample, entries without this confirmation won 1 of 5 times.")
+chikouLen  = input.int(26, "Chikou Lookback", minval=1, group="v4 Filters", active=useChikou,
+     tooltip="Bars back for the Chikou comparison. 26 is the standard Ichimoku displacement. Only used when 'Require Chikou confirmation' is on.")
+useRiskOff = input.bool(true, "Exit when close < Trend EMA", group="v4 Filters",
+     tooltip="When on, an open long is also closed as soon as the close falls below the Trend EMA, instead of waiting for the Conversion Line to cross below the Base Line. Cuts losses in sharp breakdowns.")
+
+// Ichimoku
+conversionPeriods   = input.int(9,  "Conversion Line Periods", minval=1, group="Ichimoku",
+     tooltip="Tenkan-sen lookback: midpoint of the highest high and lowest low over this many bars. Crossing above the Base Line is the entry trigger.")
+basePeriods         = input.int(26, "Base Line Periods", minval=1, group="Ichimoku",
+     tooltip="Kijun-sen lookback: midpoint of the highest high and lowest low over this many bars. The Conversion Line dropping below it closes the trade.")
+laggingSpan2Periods = input.int(52, "Lagging Span 2 Periods", minval=1, group="Ichimoku",
+     tooltip="Senkou Span B lookback (cloud only). Visual — does not affect trades.")
+displacement        = input.int(26, "Displacement", minval=1, group="Ichimoku",
+     tooltip="Bars to shift the cloud forward and the Lagging Span back. Visual — does not affect trades.")
+
+// Parabolic SAR (visual only — does not affect trades)
+sus = input.bool(true, "Show Up Trending Parabolic SAR", group="Parabolic SAR (visual only)",
+     tooltip="Plot SAR dots while price is above the SAR (uptrend). Visual only — the SAR is not used in the trading logic.")
+sds = input.bool(true, "Show Down Trending Parabolic SAR", group="Parabolic SAR (visual only)",
+     tooltip="Plot SAR dots while price is below the SAR (downtrend). Visual only — the SAR is not used in the trading logic.")
+sarActive = sus or sds
+start     = input.int(2, "Start (×0.01)", minval=0, maxval=10, group="Parabolic SAR (visual only)", active=sarActive,
+     tooltip="SAR acceleration start, multiplied by 0.01 (2 = 0.02). Disabled when both SAR plots are hidden.")
+increment = input.int(2, "Step / Sensitivity (×0.01)", minval=0, maxval=10, group="Parabolic SAR (visual only)", active=sarActive,
+     tooltip="SAR acceleration step, multiplied by 0.01 (2 = 0.02). A higher step moves the SAR closer to price, making reversals more likely; too high and it reverses too often. Disabled when both SAR plots are hidden.")
+maximum   = input.int(2, "Maximum Step (×0.10)", minval=1, maxval=10, group="Parabolic SAR (visual only)", active=sarActive,
+     tooltip="SAR maximum acceleration, multiplied by 0.10 (2 = 0.2). Caps how fast the SAR can accelerate as a trend develops; the Step carries more weight. Disabled when both SAR plots are hidden.")
+
+// ── Indicators (all stateful ta.* calls at global scope — Pine v6 lazy-eval safe) ──
+
+donchian(len) => math.avg(ta.lowest(low, len), ta.highest(high, len))
+
+ema200         = ta.ema(close, emaLength)
+conversionLine = donchian(conversionPeriods)
+baseLine       = donchian(basePeriods)
+leadLine1      = math.avg(conversionLine, baseLine)
+leadLine2      = donchian(laggingSpan2Periods)
+
+sarValue = ta.sar(start * 0.01, increment * 0.01, maximum * 0.10)
+
+// ── Signals ─────────────────────────────────────────────────────────────────
+
+inDateRange    = time >= i_start and time <= i_end
+chikouOk       = not useChikou or close > close[chikouLen]
+longCondition  = conversionLine > baseLine and close > ema200 and chikouOk
+closeCondition = conversionLine < baseLine or (useRiskOff and close < ema200)
+
+// ── Strategy execution ──────────────────────────────────────────────────────
+
+// Order size = 100% of current equity (default_qty_type) — compounding, no leverage.
+if longCondition and inDateRange
+    strategy.entry("tkcross", strategy.long)
+if closeCondition and inDateRange
+    strategy.close("tkcross")
+
+// ── Plots ───────────────────────────────────────────────────────────────────
+
+plot(conversionLine, "Conversion Line", color=#0496ff, linewidth=3)
+plot(baseLine, "Base Line", color=#991515, linewidth=3)
+plot(close, "Lagging Span", offset=-displacement, color=#459915)
+
+p1 = plot(leadLine1, "Lead 1", offset=displacement, color=color.green)
+p2 = plot(leadLine2, "Lead 2", offset=displacement, color=color.red)
+fill(p1, p2, color=leadLine1 > leadLine2 ? color.new(color.green, 90) : color.new(color.red, 90))
+
+plot(ema200, "EMA 200", color=color.purple, linewidth=4)
+
+colUp   = close >= sarValue ? color.lime : na
+colDown = close <= sarValue ? color.red : na
+plot(sus ? sarValue : na, "Up Trending SAR", style=plot.style_circles, linewidth=3, color=colUp)
+plot(sds ? sarValue : na, "Down Trending SAR", style=plot.style_circles, linewidth=3, color=colDown)

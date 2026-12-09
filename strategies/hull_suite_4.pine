@@ -1,0 +1,114 @@
+// Basic Hull Ma Pack tinkered by InSilico, converted to strategy by DashTrader.
+// v2: upgraded to Pine v6, long-only, sanitized for the backtest engine.
+// v3: BTC regime filter — enter only while BTC closes above its 200 EMA, and exit
+//     when BTC closes below it (risk-off). Derived from in-sample loss analysis on
+//     SOL 1D (2020-08 → 2023-12), checked out-of-sample (2024 → now) and on 67 other coins.
+// v4: the BTC regime reads BTC's Bull Market Support Band (20W SMA + 21W EMA, weekly bars,
+//     lookahead off) instead of BTC's daily 200 EMA: risk-on only while BTC closes above BOTH
+//     lines. Built on DOGE 1D (2019-07 → 2022-12, robust to the 2021 meme spike), one-shot
+//     OOS on DOGE 2023 → now, independent test on SOL, 65 other coins, 6 band variants.
+
+//@version=6
+strategy("Hull Suite Strategy 4", overlay=true,
+     pyramiding=1,
+     initial_capital=1000,
+     default_qty_type=strategy.percent_of_equity,
+     default_qty_value=100,
+     commission_type=strategy.commission.percent,
+     commission_value=0.1,
+     slippage=0,
+     margin_long=0,
+     margin_short=0,
+     calc_on_every_tick=false,
+     calc_on_order_fills=false,
+     use_bar_magnifier=false,
+     fill_orders_on_standard_ohlc=true)
+
+// ── Inputs ──────────────────────────────────────────────────────────────────
+
+// Date range
+i_start = input.time(timestamp("1970-01-01"), "Start Date", group="Date Range",
+     tooltip="First bar on which the strategy may place orders. The default (1970-01-01) means 'from the first bar with data': trading starts as soon as the Hull and the regime's weekly band (about 21 weeks of BTC) are ready. Note the regime symbol needs its own history too — BINANCE:BTCUSDT only starts in 2017-08, so for older BTC history set Regime Symbol to CRYPTO:BTCUSD. Set a later date to match a specific Python engine --start date.")
+i_end   = input.time(timestamp("2069-12-31"), "End Date", group="Date Range",
+     tooltip="Last bar on which the strategy may place orders. Must match the Python engine's --end date. A position still open after this date is shown as an open trade.")
+
+// Hull
+src        = input.source(close, "Source", group="Hull",
+     tooltip="Price series the Hull moving average is calculated from.")
+modeSwitch = input.string("Hma", "Hull Variation", options=["Hma", "Thma", "Ehma"], group="Hull",
+     tooltip="Hma = classic Hull (WMA-based). Ehma = EMA-based Hull (smoother). Thma = triple Hull calculated on Length/2 (more responsive).")
+length     = input.int(55, "Length", minval=2, group="Hull",
+     tooltip="Hull lookback. 55 suits swing entries; 180–200 makes it act as floating support/resistance. The trend is up while the Hull is above its value 2 bars ago.")
+
+// BTC regime filter
+useRegime   = input.bool(true, "Use BTC regime filter", group="BTC Regime Filter",
+     tooltip="When on, new longs are only opened while the regime symbol (default BINANCE:BTCUSDT) closes above its Bull Market Support Band (both the weekly SMA and the weekly EMA). Turn off to get the plain Hull Suite 2 behaviour.")
+regimeSym   = input.symbol("BINANCE:BTCUSDT", "Regime Symbol", group="BTC Regime Filter", active=useRegime,
+     tooltip="Market whose trend gates entries. BTC is the crypto market leader; use the same symbol as the Python engine's BTC data (BINANCE:BTCUSDT) to match results.")
+bmsbSmaLen  = input.int(20, "BMSB Weekly SMA Length", minval=1, group="BTC Regime Filter", active=useRegime,
+     tooltip="Bull Market Support Band: SMA of the regime symbol's WEEKLY closes. 20 weeks is the published default.")
+bmsbEmaLen  = input.int(21, "BMSB Weekly EMA Length", minval=1, group="BTC Regime Filter", active=useRegime,
+     tooltip="Bull Market Support Band: EMA of the regime symbol's WEEKLY closes. 21 weeks is the published default. The regime is 'risk-on' while the regime symbol's daily close is above both band lines.")
+riskOffExit = input.bool(true, "Exit when regime turns risk-off", group="BTC Regime Filter", active=useRegime,
+     tooltip="When on, an open long is also closed as soon as the regime symbol closes at or below the upper band line, in addition to the normal Hull exit. Cuts drawdowns during BTC bear markets.")
+
+// Visuals (do not affect trades)
+switchColor    = input.bool(true, "Color Hull according to trend?", group="Visuals",
+     tooltip="Green while the Hull is rising (above its value 2 bars ago), red while falling. When off, the Hull is drawn in orange. Visual only.")
+candleCol      = input.bool(false, "Color candles based on Hull's Trend?", group="Visuals", active=switchColor,
+     tooltip="Paint candles with the Hull trend colour. Requires 'Color Hull according to trend?'. Visual only.")
+visualSwitch   = input.bool(true, "Show as a Band?", group="Visuals",
+     tooltip="Draw the Hull and its 2-bar-old value as a filled band. When off, only the current Hull line is drawn. Visual only.")
+thicknesSwitch = input.int(1, "Line Thickness", minval=1, group="Visuals",
+     tooltip="Width of the Hull lines. Visual only.")
+transpSwitch   = input.int(40, "Band Transparency", minval=0, maxval=100, step=5, group="Visuals", active=visualSwitch,
+     tooltip="Transparency of the band fill (0 = solid, 100 = invisible). Only used when 'Show as a Band?' is on. Visual only.")
+showRegimeBg   = input.bool(true, "Shade risk-off background", group="Visuals", active=useRegime,
+     tooltip="Tint the chart background while the regime symbol is not above its Bull Market Support Band (no new longs). Visual only.")
+
+// ── Hull variants ───────────────────────────────────────────────────────────
+// int() truncation matches the v4 original (55/2 → 27); v6 '/' would otherwise return 27.5.
+
+HMA(_src, _length)  => ta.wma(2 * ta.wma(_src, int(_length / 2)) - ta.wma(_src, _length), math.round(math.sqrt(_length)))
+EHMA(_src, _length) => ta.ema(2 * ta.ema(_src, int(_length / 2)) - ta.ema(_src, _length), math.round(math.sqrt(_length)))
+THMA(_src, _length) => ta.wma(ta.wma(_src, int(_length / 3)) * 3 - ta.wma(_src, int(_length / 2)) - ta.wma(_src, _length), _length)
+
+// All three computed every bar at global scope (Pine v6 lazy-eval safe); the switch only selects.
+hmaVal  = HMA(src, length)
+ehmaVal = EHMA(src, length)
+thmaVal = THMA(src, int(length / 2))
+HULL    = modeSwitch == "Hma" ? hmaVal : modeSwitch == "Ehma" ? ehmaVal : thmaVal
+MHULL   = HULL
+SHULL   = HULL[2]
+
+// ── BTC regime: daily close vs the WEEKLY Bull Market Support Band (no lookahead) ──
+// lookahead_off: a week's band value appears on the daily bar that closes that week (Sunday for crypto).
+
+regimeClose = request.security(regimeSym, timeframe.period, close, lookahead=barmerge.lookahead_off)
+bmsbSma     = request.security(regimeSym, "W", ta.sma(close, bmsbSmaLen), lookahead=barmerge.lookahead_off)
+bmsbEma     = request.security(regimeSym, "W", ta.ema(close, bmsbEmaLen), lookahead=barmerge.lookahead_off)
+riskOn      = not useRegime or (not na(bmsbSma) and not na(bmsbEma) and regimeClose > math.max(bmsbSma, bmsbEma))
+
+// ── Signals ─────────────────────────────────────────────────────────────────
+
+inDateRange = time >= i_start and time <= i_end
+hullUp      = HULL > HULL[2]
+hullDown    = HULL < HULL[2]
+longEntry   = hullUp and riskOn
+longExit    = hullDown or (useRegime and riskOffExit and not riskOn)
+
+// ── Strategy execution (long-only, 100% of equity, no leverage) ─────────────
+
+if longEntry and inDateRange
+    strategy.entry("buy", strategy.long)
+if longExit and inDateRange
+    strategy.close("buy")
+
+// ── Plots ───────────────────────────────────────────────────────────────────
+
+hullColor = switchColor ? (hullUp ? #00ff00 : #ff0000) : #ff9800
+Fi1 = plot(MHULL, "MHULL", color=color.new(hullColor, 50), linewidth=thicknesSwitch)
+Fi2 = plot(visualSwitch ? SHULL : na, "SHULL", color=color.new(hullColor, 50), linewidth=thicknesSwitch)
+fill(Fi1, Fi2, title="Band Filler", color=color.new(hullColor, transpSwitch))
+barcolor(candleCol and switchColor ? hullColor : na)
+bgcolor(useRegime and showRegimeBg and not riskOn ? color.new(color.gray, 85) : na, title="Risk-off background")
